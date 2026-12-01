@@ -1740,14 +1740,23 @@ void RequestGroupMan::setFxVideoIdentity(a2_gid_t parentGid, const std::string& 
 }
 
 void RequestGroupMan::setDomainVolumeBudgetExternal(
-    const std::string& domain, std::vector<std::chrono::system_clock::time_point> admissions)
+    const std::string& domain, std::vector<std::chrono::system_clock::time_point> admissions,
+    bool onlyIfNewer)
 {
   auto normalized = normalizeDomainKey(domain);
+  std::sort(admissions.begin(), admissions.end());
+  if (onlyIfNewer) {
+    auto itr = domainVolumeBudgetExternal_.find(normalized);
+    if (admissions.empty() ||
+        (itr != domainVolumeBudgetExternal_.end() && !itr->second.empty() &&
+         itr->second.back() >= admissions.back())) {
+      return;
+    }
+  }
   if (admissions.empty()) {
     domainVolumeBudgetExternal_.erase(normalized);
     return;
   }
-  std::sort(admissions.begin(), admissions.end());
   A2_LOG_INFO(fmt("[fx-volume-budget] domain=%s external (app) admissions=%lu",
                   normalized.c_str(), static_cast<unsigned long>(admissions.size())));
   domainVolumeBudgetExternal_[normalized] =

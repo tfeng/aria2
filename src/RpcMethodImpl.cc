@@ -43,10 +43,12 @@
 #include <ctime>
 #include <cstdio>
 #include <cstdlib>
+#include <climits>
 #include <cstring>
 #include <strings.h>
 #include <dirent.h>
 #include <sys/wait.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <errno.h>
 #include <signal.h>
@@ -218,6 +220,15 @@ struct FxMergeJob {
     return cancelFlag->load(std::memory_order_relaxed);
   }
   void requestCancel() { cancelFlag->store(true, std::memory_order_relaxed); }
+  // 2026-12-01: set only by fxplayer.removeMergeOutput (the app deleted the save), never by a stop or a plain
+  // remove. A merge worker that still published after the delete removes its own output in the writeback.
+  std::shared_ptr<std::atomic<bool>> deleteFlag =
+      std::make_shared<std::atomic<bool>>(false);
+  bool deleteRequested() const
+  {
+    return deleteFlag->load(std::memory_order_relaxed);
+  }
+  void requestDelete() { deleteFlag->store(true, std::memory_order_relaxed); }
   std::time_t terminalEpochSec = 0;
   // 2026-11-08: segments found complete on disk from an earlier attempt and reused without a request
   // (fxMergeTrySkipCompletedChild), and the children already checked for that (checked once each).
@@ -1482,6 +1493,46 @@ void fxCloseFd(int& fd)
   }
 }
 
+// Closes descriptors [from, to] in a forked child (async-signal-safe: no allocation). close_range where the kernel has
+// it (Linux 5.9+), else one close() per descriptor up to `openMax`.
+static void fxCloseFdRange(int from, int to, long openMax)
+{
+  if (from > to) {
+    return;
+  }
+#if defined(__linux__) && defined(SYS_close_range)
+  if (syscall(SYS_close_range, static_cast<unsigned int>(from), static_cast<unsigned int>(to), 0) == 0) {
+    return;
+  }
+#endif
+  const long last = std::min(static_cast<long>(to), openMax - 1);
+  for (long fd = from; fd <= last; ++fd) {
+    close(static_cast<int>(fd));
+  }
+}
+
+// An output path the app may name (2026-12-02 review): absolute, no "." or ".." component, not a directory.
+static bool fxIsSafeOutputPath(const std::string& path)
+{
+  if (path.empty() || path[0] != '/' || path.back() == '/') {
+    return false;
+  }
+  size_t start = 1;
+  while (start <= path.size()) {
+    size_t end = path.find('/', start);
+    if (end == std::string::npos) {
+      end = path.size();
+    }
+    const std::string part = path.substr(start, end - start);
+    if (part.empty() || part == "." || part == "..") {
+      return false;
+    }
+    start = end + 1;
+  }
+  return true;
+}
+
+
 // 2026-11-14: runs one external tool (ffmpeg, ffprobe) and waits for it, for at most `timeout`, stopping it early
 // when `job`'s cancel flag is set; returns how it ended plus the first FX_CHILD_CAPTURE_CAP bytes it wrote to
 // `captureFd` (STDOUT_FILENO or STDERR_FILENO; the other one and stdin are /dev/null). `bins` are the paths tried in
@@ -1535,6 +1586,8 @@ FxChildRun fxRunChild(const char* const* bins, const std::vector<std::string>& a
   }
   int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
   const pid_t aria2Pid = getpid();
+  // For the waiter's close loop below (computed here: sysconf isn't async-signal-safe).
+  const long openMax = std::min(sysconf(_SC_OPEN_MAX) > 0 ? sysconf(_SC_OPEN_MAX) : 1024L, 65536L);
 
   const pid_t waiter = fork();
   if (waiter == -1) {
@@ -1564,6 +1617,22 @@ FxChildRun fxRunChild(const char* const* bins, const std::vector<std::string>& a
     sigaction(SIGTERM, &sa, nullptr); // a stop's SIGTERM is for the tool; the waiter stays to report
     close(outPipe[0]);
     close(statusPipe[0]);
+    // The waiter never execs, so O_CLOEXEC doesn't apply to it: close everything aria2 had open except what it uses
+    // (2026-12-02 review). Otherwise, for as long as ffmpeg runs, it kept the Telegram helper's stdin open (so the
+    // helper never saw EOF and couldn't be restarted or shut down) and every socket aria2 closed meanwhile.
+    {
+      int keep[3] = {outPipe[1], statusPipe[1], devnull};
+      std::sort(keep, keep + 3);
+      int from = 3;
+      for (int k : keep) {
+        if (k < from) {
+          continue;
+        }
+        fxCloseFdRange(from, k - 1, openMax);
+        from = k + 1;
+      }
+      fxCloseFdRange(from, INT_MAX, openMax);
+    }
     const pid_t waiterPid = getpid();
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
     const pid_t tool = _Fork();
@@ -1856,7 +1925,7 @@ bool fxRemuxSegments(FxMergeJob& job, const std::string& partPath,
   }
   else {
     args.insert(args.end(), {"-allowed_extensions", "ALL", "-allowed_segment_extensions", "ALL", "-extension_picky",
-                             "0", "-protocol_whitelist", "file,crypto,data,http,https,tcp,tls", "-f", "hls", "-i",
+                             "0", "-protocol_whitelist", "file,crypto,data", "-f", "hls", "-i",
                              listPath, "-fflags", "+genpts", "-reset_timestamps", "1", "-c", "copy"});
     if (outputMpegTs) {
       args.insert(args.end(), {"-f", "mpegts"});
@@ -2558,7 +2627,7 @@ a2_gid_t fxAddMerge(const List* params, DownloadEngine* e, a2_gid_t restoreGid,
          tmpDir.compare(0, defaultTmpDir.size() + 1, defaultTmpDir + ".") == 0 &&
          tmpDir.find('/', defaultTmpDir.size()) == std::string::npos &&
          tmpDir.compare(defaultTmpDir.size(), std::string::npos, ".") != 0);
-    if (traversal || !ownName || File(outputPath).getBasename().empty()) {
+    if (traversal || !ownName || !fxIsSafeOutputPath(outputPath)) {
       throw DL_ABORT_EX(fmt("Refusing unsafe merge paths: tmpDir=%s output=%s",
                             tmpDir.c_str(), outputPath.c_str()));
     }
@@ -2758,7 +2827,11 @@ a2_gid_t fxAddMerge(const List* params, DownloadEngine* e, a2_gid_t restoreGid,
         entry.domain, entry.count, std::chrono::seconds(entry.windowSeconds));
   }
   for (auto& entry : fxDomainVolumeBudgetExternal) {
-    e->getRequestGroupMan()->setDomainVolumeBudgetExternal(entry.first, std::move(entry.second));
+    // A restored job replays its original request, so its list can be older than one another restored job (or a
+    // later fxplayer.reportVolume) already installed: jobs restore in GID order, not age order (2026-12-02 review).
+    // Then keep the newer one, or the shared budget would forget the app's later admissions.
+    e->getRequestGroupMan()->setDomainVolumeBudgetExternal(entry.first, std::move(entry.second),
+                                                           /* onlyIfNewer */ restoreGid != 0);
   }
   for (const auto& entry : fxDomainVideoGaps) {
     e->getRequestGroupMan()->setDomainVideoGapOverride(entry.domain, entry.minMs, entry.maxMs);
@@ -2879,21 +2952,19 @@ std::unique_ptr<ValueBase> FxplayerRetryMergeRpcMethod::process(
     throw DL_ABORT_EX("Cannot retry merge: the job's segments were already cleaned up; re-add the job.");
   }
 
+  // Same single remux slot as the automatic path (fxMergeSlotMutex's comment). Not waited for (2026-12-02 review):
+  // another download's remux can hold it for hours, and this call runs on aria2's only event thread, so waiting
+  // stopped every download, RPC call and Telegram job meanwhile. Busy = a retryable error; the job stays failed.
+  std::unique_lock<std::mutex> slotLock(fxMergeSlotMutex, std::defer_lock);
+  if (fxFinalizeNeedsSlot(job) && !slotLock.try_lock()) {
+    throw DL_ABORT_EX("Cannot retry merge right now: another download is being merged. Try again in a few minutes.");
+  }
   job.errorCode = 0;
   job.errorMessage.clear();
   job.state = FX_MERGE_MERGING;
-  bool finalizeOk;
-  {
-    // Same single remux slot as the automatic path (fxMergeSlotMutex's comment) -- if an automatic
-    // merge for some OTHER download is mid-ffmpeg right now, this call waits for it rather than
-    // forking a second concurrent ffmpeg. This call is already documented to block the whole daemon
-    // for its own remux duration (rare, explicit user action); waiting for someone else's remux to
-    // finish first extends that same accepted tradeoff, it doesn't introduce a new one.
-    std::unique_lock<std::mutex> slotLock(fxMergeSlotMutex, std::defer_lock);
-    if (fxFinalizeNeedsSlot(job)) {
-      slotLock.lock();
-    }
-    finalizeOk = fxFinalizeMerge(job);
+  bool finalizeOk = fxFinalizeMerge(job);
+  if (slotLock.owns_lock()) {
+    slotLock.unlock();
   }
   if (!finalizeOk) {
     fxSettleFailedJob(job);
@@ -3080,8 +3151,7 @@ std::unique_ptr<ValueBase> FxplayerRemoveMergeOutputRpcMethod::process(const Rpc
   fxPruneExpiredMergeJobs();
   const String* outputParam = checkRequiredParam<String>(req, 0);
   const std::string outputPath = outputParam->s();
-  if (outputPath.empty() || outputPath.back() == '/' || outputPath.find("/../") != std::string::npos ||
-      outputPath.compare(0, 3, "../") == 0 || File(outputPath).getBasename().empty()) {
+  if (!fxIsSafeOutputPath(outputPath)) {
     throw DL_ABORT_EX(fmt("fxplayer.removeMergeOutput: unsafe output path: %s", outputPath.c_str()));
   }
 
@@ -3103,6 +3173,7 @@ std::unique_ptr<ValueBase> FxplayerRemoveMergeOutputRpcMethod::process(const Rpc
         e->getRequestGroupMan()->removeDownloadResult(gid);
       }
       else {
+        job.requestDelete();
         job.requestCancel();
         fxHaltRemainingChildren(job, e);
         if (job.state != FX_MERGE_MERGING) {
@@ -3356,6 +3427,17 @@ void fxFinalizeMergeAsync(a2_gid_t parentGid)
                         ownerChanged ? "superseded" : "finished", fxMergeStateName(job.state)));
         fxReleaseTelegramCopy(snapshot);
       }
+      fxSettleFailedJob(job);
+      return;
+    }
+    // 2026-12-01: the app deleted this save after the worker's last cancel check but before or during its publish.
+    // The app already removed the output, so the published video would reappear with nothing to delete it.
+    // Only a delete does this: a stop or a plain remove keeps a video that finished.
+    if (snapshot.state == FX_MERGE_MERGED && job.deleteRequested()) {
+      A2_LOG_WARN(fmt("[fxmerge] parent=%s published output=%s after the save was deleted; removing it",
+                      GroupId::toHex(parentGid).c_str(), job.outputPath.c_str()));
+      File(job.outputPath).remove();
+      fxMarkFailed(job, FX_MERGE_ERR_CANCELED, "merge canceled by user", true);
       fxSettleFailedJob(job);
       return;
     }

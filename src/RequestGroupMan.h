@@ -358,7 +358,8 @@ public:
   // FXPlayer extension: replace the external (app-side) admission history for `domain` -- see
   // domainVolumeBudgetExternal_. An empty vector clears it.
   void setDomainVolumeBudgetExternal(const std::string& domain,
-                                     std::vector<std::chrono::system_clock::time_point> admissions);
+                                     std::vector<std::chrono::system_clock::time_point> admissions,
+                                     bool onlyIfNewer = false);
 
   // FXPlayer extension (2026-11-07): this daemon's own admissions for `domain` (the exact budget key,
   // e.g. "hls*.xnxx-cdn.com") still inside `window`, as unix seconds, oldest first -- so the app can wait

@@ -94,19 +94,30 @@ struct x509_sk_deleter {
 typedef std::unique_ptr<STACK_OF(X509), x509_sk_deleter> x509_sk_t;
 
 #ifdef HAVE_BORINGSSL_IMPERSONATE
-// Chrome 116.0.5845.180's exact cipher list, verbatim from curl-impersonate's curl_chrome116 wrapper
-// script (see FXPlayer's Docs/SSL.md). Passed to SSL_CTX_set_cipher_list as one combined string —
-// BoringSSL accepts the TLS_*-named TLS 1.3 suites within this classic cipher-list string (its TLS 1.3
-// suite set is otherwise fixed/automatic); this mirrors curl-impersonate's own call exactly rather than
-// splitting it, since that's the proven-working form (its own code never calls the separate
-// SSL_CTX_set_ciphersuites path for this profile either — see curl-8.1.1/lib/vtls/openssl.c:3895-3904).
-const char* const kChrome116CipherList =
+// Chrome 152 (Windows), from curl-impersonate v2.3.3's "chrome152" profile; applied below and in
+// LibsslTLSSession.cc the way its curl patch does. Change these together with the headers the app sends
+// (WebUserAgent.aria2Chrome in the FXPlayer repo; see INSTALL.fxplayer).
+const char* const kChromeCipherList =
     "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:"
     "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
     "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
     "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
     "ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:"
     "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA";
+const char* const kChromeGroups = "X25519MLKEM768:X25519:P-256:P-384";
+const uint16_t kChromeSignatureAlgorithms[] = {
+    SSL_SIGN_ML_DSA_44,
+    SSL_SIGN_ML_DSA_65,
+    SSL_SIGN_ML_DSA_87,
+    SSL_SIGN_ECDSA_SECP256R1_SHA256,
+    SSL_SIGN_RSA_PSS_RSAE_SHA256,
+    SSL_SIGN_RSA_PKCS1_SHA256,
+    SSL_SIGN_ECDSA_SECP384R1_SHA384,
+    SSL_SIGN_RSA_PSS_RSAE_SHA384,
+    SSL_SIGN_RSA_PKCS1_SHA384,
+    SSL_SIGN_RSA_PSS_RSAE_SHA512,
+    SSL_SIGN_RSA_PKCS1_SHA512,
+};
 
 #  ifdef HAVE_BROTLI_IMPERSONATE
 // Taken from curl-impersonate (adapted from Chromium's net/ssl/cert_compression.cc), which in turn is
@@ -133,7 +144,41 @@ int decompressBrotliCert(SSL*, CRYPTO_BUFFER** out, size_t uncompressedLen,
   return 1;
 }
 #  endif // HAVE_BROTLI_IMPERSONATE
-#endif   // HAVE_BORINGSSL_IMPERSONATE
+
+bool applyChromeProfile(SSL_CTX* ctx)
+{
+  SSL_CTX_set_options(ctx, SSL_OP_LEGACY_SERVER_CONNECT);
+  SSL_CTX_set_mode(ctx,
+                   SSL_MODE_CBC_RECORD_SPLITTING | SSL_MODE_ENABLE_FALSE_START);
+  // Extensions 5 (status_request) and 18 (signed_certificate_timestamp).
+  SSL_CTX_enable_ocsp_stapling(ctx);
+  SSL_CTX_enable_signed_cert_timestamps(ctx);
+  SSL_CTX_set_grease_enabled(ctx, 1);
+  SSL_CTX_set_permute_extensions(ctx, 1);
+  SSL_CTX_set_key_shares_limit(ctx, 2);
+  SSL_CTX_set_key_usage_check_enabled(ctx, 1);
+  const size_t numSigalgs = sizeof(kChromeSignatureAlgorithms) /
+                            sizeof(kChromeSignatureAlgorithms[0]);
+  if (!SSL_CTX_set1_curves_list(ctx, kChromeGroups) ||
+      !SSL_CTX_set_signing_algorithm_prefs(ctx, kChromeSignatureAlgorithms,
+                                           numSigalgs) ||
+      !SSL_CTX_set_verify_algorithm_prefs(ctx, kChromeSignatureAlgorithms,
+                                          numSigalgs)) {
+    return false;
+  }
+#  ifdef HAVE_BROTLI_IMPERSONATE
+  // Extension 27 (compress_certificate).
+  if (!SSL_CTX_add_cert_compression_alg(ctx, TLSEXT_cert_compression_brotli,
+                                        nullptr, decompressBrotliCert)) {
+    return false;
+  }
+#  endif // HAVE_BROTLI_IMPERSONATE
+  // http/1.1 only, unlike Chrome (which also offers h2): aria2 doesn't speak HTTP/2, so a server that picked
+  // it would break the download. This is the one known difference (FXPlayer's Docs/SSL.md).
+  static const uint8_t alpn[] = {8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+  return SSL_CTX_set_alpn_protos(ctx, alpn, sizeof(alpn)) == 0;   // 0 = success here
+}
+#endif // HAVE_BORINGSSL_IMPERSONATE
 
 } // namespace
 
@@ -193,42 +238,17 @@ OpenSSLTLSContext::OpenSSLTLSContext(TLSSessionSide side, TLSVersion minVer)
   SSL_CTX_set_mode(sslCtx_, SSL_MODE_RELEASE_BUFFERS);
 #endif
 #ifdef HAVE_BORINGSSL_IMPERSONATE
-  // Chrome 116 TLS fingerprint (see Docs/SSL.md for the full investigation + curl-impersonate reference).
-  // Client-side only: side_ isn't set until after this block runs (see below), but TLS_SERVER only ever
-  // happens for the RPC listener, which has nothing to impersonate — harmless to apply unconditionally.
-  if (SSL_CTX_set_cipher_list(sslCtx_, kChrome116CipherList) == 0) {
+  if (SSL_CTX_set_cipher_list(sslCtx_, kChromeCipherList) == 0) {
     good_ = false;
     A2_LOG_ERROR(fmt("SSL_CTX_set_cipher_list() failed. Cause: %s",
                      ERR_error_string(ERR_get_error(), nullptr)));
   }
-  // curl-impersonate: extension order permutation, matching Chrome's own randomization
-  // (curl-8.1.1/lib/vtls/openssl.c:4003-4004).
-  SSL_CTX_set_permute_extensions(sslCtx_, 1);
-  // curl-impersonate: TLS extensions 5 (status_request) and 18 (signed_certificate_timestamp) — Chrome
-  // sends both on every ClientHello (curl-8.1.1/lib/vtls/openssl.c:3878-3881).
-  SSL_CTX_enable_ocsp_stapling(sslCtx_);
-  SSL_CTX_enable_signed_cert_timestamps(sslCtx_);
-  // curl-impersonate: matches Chrome's own record-splitting + TLS False Start behavior
-  // (curl-8.1.1/lib/vtls/openssl.c:3875-3876).
-  SSL_CTX_set_mode(sslCtx_, SSL_MODE_CBC_RECORD_SPLITTING | SSL_MODE_ENABLE_FALSE_START);
-#  ifdef HAVE_BROTLI_IMPERSONATE
-  // curl-impersonate: TLS extension 27 (compress_certificate), brotli algorithm
-  // (curl-8.1.1/lib/vtls/openssl.c:2792-2821).
-  if (!SSL_CTX_add_cert_compression_alg(sslCtx_, TLSEXT_cert_compression_brotli,
-                                        nullptr, decompressBrotliCert)) {
-    A2_LOG_WARN("SSL_CTX_add_cert_compression_alg(brotli) failed — continuing without it.");
-  }
-#  endif // HAVE_BROTLI_IMPERSONATE
-  // ALPN: http/1.1 only, NOT h2 — deliberate deviation from curl-impersonate's own reference (which
-  // offers h2) documented in Docs/SSL.md: aria2 has no HTTP/2 wire-protocol implementation at all, so
-  // advertising h2 and having a server actually pick it would break every download outright. A real
-  // Chrome ClientHello always offers h2 too, so this one extension's content remains a known, deliberate
-  // gap in the resulting fingerprint — everything else in this profile still applies.
-  {
-    static const uint8_t kAlpnHttp11[] = {8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
-    if (SSL_CTX_set_alpn_protos(sslCtx_, kAlpnHttp11, sizeof(kAlpnHttp11)) != 0) {
-      A2_LOG_WARN("SSL_CTX_set_alpn_protos() failed — continuing without ALPN.");
-    }
+  // The rest is for downloads only, not the RPC server. A setting that can't be applied fails the context:
+  // connecting without it would look like no browser.
+  if (side_ == TLS_CLIENT && !applyChromeProfile(sslCtx_)) {
+    good_ = false;
+    A2_LOG_ERROR(fmt("Chrome TLS profile could not be applied. Cause: %s",
+                     ERR_error_string(ERR_get_error(), nullptr)));
   }
 #else    // !HAVE_BORINGSSL_IMPERSONATE
   if (SSL_CTX_set_cipher_list(sslCtx_, "HIGH:!aNULL:!eNULL") == 0) {
@@ -238,7 +258,10 @@ OpenSSLTLSContext::OpenSSLTLSContext(TLSSessionSide side, TLSVersion minVer)
   }
 #endif   // HAVE_BORINGSSL_IMPERSONATE
 
-#if OPENSSL_VERSION_NUMBER < 0x30000000L &&                                    \
+// Not with BoringSSL: there, SSL_CTX_set_tmp_ecdh() replaces the whole group list, so until 2026-12-01 aria2
+// offered only P-256, which no Chrome does.
+#if !defined(HAVE_BORINGSSL_IMPERSONATE) &&                                    \
+    OPENSSL_VERSION_NUMBER < 0x30000000L &&                                    \
     OPENSSL_VERSION_NUMBER >= 0x0090800fL
 #  ifndef OPENSSL_NO_ECDH
   auto ecdh = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
@@ -251,8 +274,8 @@ OpenSSLTLSContext::OpenSSLTLSContext(TLSSessionSide side, TLSVersion minVer)
     EC_KEY_free(ecdh);
   }
 #  endif // OPENSSL_NO_ECDH
-#endif   // OPENSSL_VERSION_NUMBER < 0x30000000L && OPENSSL_VERSION_NUMBER >=
-         // 0x0090800fL
+#endif   // !HAVE_BORINGSSL_IMPERSONATE && OPENSSL_VERSION_NUMBER < 0x30000000L
+         // && OPENSSL_VERSION_NUMBER >= 0x0090800fL
 }
 
 OpenSSLTLSContext::~OpenSSLTLSContext() { SSL_CTX_free(sslCtx_); }

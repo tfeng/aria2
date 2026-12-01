@@ -25,7 +25,7 @@ set -euo pipefail
 
 # Upstream tdlib/td has no regular release tags; master is what its own docs build. Bump with --bump.
 TDLIB_REPO="https://github.com/tdlib/td.git"
-TDLIB_SHA="c8828d50f5eac2fc7089ce1089d7ce9095c61b5e"   # master 2026-11-14 (TDLib 1.8.70)
+TDLIB_SHA="96f502d3381f5b6b081c2c70a4dae8cfa09e3d56"   # master 2026-11-27 (TDLib 1.8.71, same as the app)
 
 FORCE=0
 BUMP=0

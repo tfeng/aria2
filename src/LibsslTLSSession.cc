@@ -38,7 +38,18 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#ifdef HAVE_BORINGSSL_IMPERSONATE
+#  include <algorithm>
+#  include <limits>
+#  include <string>
+#  include <vector>
+
+#  include <openssl/bytestring.h>
+#  include <openssl/rand.h>
+#endif // HAVE_BORINGSSL_IMPERSONATE
+
 #include "LogFactory.h"
+#include "Logger.h"
 #include "util.h"
 #include "SocketCore.h"
 
@@ -52,6 +63,67 @@ const unsigned char* ASN1_STRING_get0_data(ASN1_STRING* x)
 }
 } // namespace
 #endif // !OPENSSL_101_API
+
+#ifdef HAVE_BORINGSSL_IMPERSONATE
+namespace {
+// The per-connection part of the Chrome 152 profile (the rest is in LibsslTLSContext.cc), client side only.
+
+// Extension 51764: the root certificates Chrome says it trusts.
+const char* const kChromeTrustAnchors[] = {
+    "11129.9.11",         "11129.9.7",          "52580.200109.1.18",
+    "11129.9.10",         "11129.9.8",          "44947.2.13",
+    "44947.2.14",         "44947.2.1",          "52580.200109.1.11",
+    "11129.9.15",         "44947.2.20",         "11129.9.1",
+    "11129.9.4",          "11129.9.12",         "44947.2.18",
+    "44947.2.15",         "11129.9.13",         "52580.200109.1.13",
+    "52580.200109.1.10",  "52580.200109.1.12",  "52580.200109.1.9",
+    "11129.9.6",          "52580.200109.1.7",   "11129.9.5",
+    "44947.2.6",          "52580.200109.1.19",  "44947.2.19",
+    "52580.200109.1.8",
+};
+
+struct CryptoRandom {
+  typedef uint32_t result_type;
+  static constexpr result_type min() { return 0; }
+  static constexpr result_type max()
+  {
+    return std::numeric_limits<result_type>::max();
+  }
+  result_type operator()()
+  {
+    result_type v = 0;
+    RAND_bytes(reinterpret_cast<uint8_t*>(&v), sizeof(v));
+    return v;
+  }
+};
+
+// Sets the trust anchors in a new random order for every connection, as curl-impersonate does.
+bool setTrustAnchors(SSL* ssl)
+{
+  std::vector<std::string> ids(std::begin(kChromeTrustAnchors),
+                               std::end(kChromeTrustAnchors));
+  std::shuffle(ids.begin(), ids.end(), CryptoRandom());
+  CBB out;
+  if (!CBB_init(&out, 256)) {
+    return false;
+  }
+  bool ok = true;
+  for (const auto& id : ids) {
+    CBB one;
+    if (!CBB_add_u8_length_prefixed(&out, &one) ||
+        !CBB_add_asn1_relative_oid_from_text(&one, id.data(), id.size()) ||
+        !CBB_flush(&out)) {
+      ok = false;
+      break;
+    }
+  }
+  ok = ok &&
+       SSL_set1_requested_trust_anchors(ssl, CBB_data(&out), CBB_len(&out));
+  CBB_cleanup(&out);
+  return ok;
+}
+} // namespace
+#endif // HAVE_BORINGSSL_IMPERSONATE
 
 TLSSession* TLSSession::make(TLSContext* ctx)
 {
@@ -82,12 +154,22 @@ int OpenSSLTLSSession::init(sock_t sockfd)
     return TLS_ERR_ERROR;
   }
 #ifdef HAVE_BORINGSSL_IMPERSONATE
-  // curl-impersonate: ALPS extension (17513), matching the http/1.1-only ALPN offered in
-  // LibsslTLSContext.cc — see its comment for why this profile doesn't also offer h2
-  // (curl-8.1.1/lib/vtls/openssl.c:4060-4070).
-  static const char kAlpsHttp11[] = "http/1.1";
-  SSL_add_application_settings(
-      ssl_, reinterpret_cast<const uint8_t*>(kAlpsHttp11), sizeof(kAlpsHttp11) - 1, nullptr, 0);
+  if (tlsContext_->getSide() == TLS_CLIENT) {
+    // Nothing else checks the download context, so a profile that couldn't be applied is refused here.
+    if (!tlsContext_->good()) {
+      A2_LOG_ERROR("Not connecting: the Chrome TLS profile is incomplete.");
+      rv_ = -1;
+      return TLS_ERR_ERROR;
+    }
+    // A placeholder ("GREASE") ECH extension (65037), as Chrome sends when the server has no ECH config.
+    SSL_set_enable_ech_grease(ssl_, 1);
+    // No ALPS extension: Chrome sends it only together with h2, which aria2 doesn't offer (until 2026-12-01
+    // aria2 sent it for http/1.1, which Chrome never does).
+    if (!setTrustAnchors(ssl_)) {
+      rv_ = -1;
+      return TLS_ERR_ERROR;
+    }
+  }
 #endif // HAVE_BORINGSSL_IMPERSONATE
   return TLS_ERR_OK;
 }
@@ -239,6 +321,12 @@ int OpenSSLTLSSession::tlsConnect(const std::string& hostname,
   if (ret != TLS_ERR_OK) {
     return ret;
   }
+#ifdef HAVE_BORINGSSL_IMPERSONATE
+  if (tlsContext_->getSide() == TLS_CLIENT) {
+    // Chrome lets an HTTP/1.1 server renegotiate; curl-impersonate allows it once.
+    SSL_set_renegotiate_mode(ssl_, ssl_renegotiate_once);
+  }
+#endif // HAVE_BORINGSSL_IMPERSONATE
   if (tlsContext_->getSide() == TLS_CLIENT && tlsContext_->getVerifyPeer()) {
     // verify peer
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L

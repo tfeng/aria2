@@ -2,7 +2,7 @@ FXPlayer build instructions
 ****************************
 
 This file documents how to build THIS FORK for FXPlayer's use case: aria2 with curl-impersonate's
-Chrome-116 TLS/HTTP fingerprint (BoringSSL + brotli), plus the fxplayer.* RPC methods (merge/remux,
+Chrome 152 TLS fingerprint (BoringSSL + brotli), plus the fxplayer.* RPC methods (merge/remux,
 per-domain connection limiting) layered on top of upstream aria2. It supplements, not replaces, the
 generic autotools INSTALL file in this directory.
 
@@ -24,18 +24,19 @@ No manual dependency setup and no assumption of any pre-existing local checkout 
 anywhere on the machine.
 
 fetch-curl-impersonate-deps.sh (repo root) builds the two vendored dependencies
---with-boringssl-impersonate/--with-brotli-impersonate need: a patched BoringSSL carrying Chrome 116's
-TLS profile, and brotli for its certificate-compression extension. It shallow-fetches
-lwthiker/curl-impersonate at a pinned commit into a gitignored scratch dir (build/curl-impersonate-src/)
--- used READ-ONLY, purely as a source of its own official patches and Makefile targets, never modified --
-and drives that project's own `make` targets for just these two library sets (curl-impersonate's Makefile
-already does the correct native-Linux CMake/autotools build for them; this script doesn't reimplement any
-of it). curl-impersonate's own curl/nghttp2 are deliberately NOT built -- aria2 uses its own HTTP stack
-and only borrows curl-impersonate's TLS backend + brotli decompression (src/LibsslTLSContext.cc,
-src/LibsslTLSSession.cc). Output lands at deps/boringssl-impersonate/{lib,include}/ and
-deps/brotli-impersonate/{lib,include}/ -- gitignored, and exactly the shape configure.ac expects.
-Idempotent (a stamp file keyed on the pinned commit, deps/boringssl-impersonate/.built-<sha>, skips rebuilding
-on a second run); pass --force to re-fetch and rebuild anyway.
+--with-boringssl-impersonate/--with-brotli-impersonate need: curl-impersonate's patched BoringSSL, and brotli for
+Chrome's certificate-compression extension. It fetches lexiforest/curl-impersonate at a pinned commit into a
+gitignored scratch dir (build/curl-impersonate-src/) -- used READ-ONLY, for its patches and for the versions and
+SHA-256s in its CMakeLists.txt -- then downloads, checks, patches and builds just those two libraries with
+CMake/Ninja. Its curl and nghttp2 are deliberately NOT built: aria2 has its own HTTP stack, and sets up the Chrome
+152 profile itself (src/LibsslTLSContext.cc, src/LibsslTLSSession.cc). Output lands at
+deps/boringssl-impersonate/{lib,include}/ and deps/brotli-impersonate/{lib,include}/ -- gitignored, and exactly the
+shape configure.ac expects. Idempotent (a stamp file keyed on the pinned commit,
+deps/boringssl-impersonate/.built-<sha>, skips rebuilding on a second run); pass --force to re-fetch and rebuild
+anyway, JOBS=N to limit parallel compiles. Needs git curl cmake ninja-build patch unzip g++.
+
+After it has rebuilt the libraries, run `make clean` before `make`: make doesn't notice that they changed, and
+objects compiled against the old BoringSSL headers must not be linked with the new libraries.
 
 --with-boringssl-impersonate/--with-brotli-impersonate accept a bare flag (no =DIR) that defaults to
 deps/boringssl-impersonate / deps/brotli-impersonate respectively -- the exact paths the fetch script
@@ -197,8 +198,20 @@ genuine certificate/handshake/connection failure would show a distinctly differe
 Keeping in sync with FXPlayer (the iOS app)
 ==============================================
 
-FXPlayer's own iOS build (Scripts/build-curl-impersonate.sh in the FXPlayer app repo) fetches
-curl-impersonate the same way, at the SAME pinned commit as fetch-curl-impersonate-deps.sh in this repo --
-the two must always agree, since the app and this daemon both claim to be the same browser and a mismatch
-would itself be a detectable inconsistency. See Docs/SSL.md's "bumping the pinned curl-impersonate
-revision" section (in the FXPlayer app repo) before changing the pinned commit in either place.
+aria2 and the FXPlayer app both claim to be the same browser, from the same account and IP address. Three things
+name the Chrome version and must change together:
+
+  - this repo: the TLS profile in src/LibsslTLSContext.cc and src/LibsslTLSSession.cc (Chrome 152)
+  - the app: WebUserAgent.aria2Chrome and aria2ClientHints, the headers it sends with every job
+  - aria2.conf: user-agent, the default for downloads the app didn't add
+
+Both repos currently use curl-impersonate v2.3.3, but the pinned commit alone doesn't decide the version here. Steps
+for a newer Chrome ("Bumping the pinned revision" in the app repo's Docs/SSL.md has the details):
+
+  1. Take the settings from the profile in curl-impersonate's patches/curl.patch, and how they are applied from its
+     changes to lib/vtls/openssl.c.
+  2. Compare aria2's ClientHello with that library's own, with HTTP/2 OFF in both. Several extensions depend on
+     it: ALPS, for example, is only sent together with h2. Compare every field, not just JA4, which doesn't cover
+     the key-exchange groups. Record both with a listener on this machine, never with a site you download from.
+  3. Test that an untrusted certificate and a wrong hostname are still refused.
+  4. Install the new aria2 while no jobs are saved or running (a saved job keeps its old headers), then the app.
