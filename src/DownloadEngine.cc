@@ -352,6 +352,16 @@ std::string createSockPoolKey(const std::string& host, uint16_t port,
   }
   return key;
 }
+
+// A direct (no proxy) HTTP/HTTPS connection is only reusable for the host it was opened for: its TLS SNI (and
+// any server-side virtual-host state) belongs to that name. "http|host|addr(port)": '|' never appears in
+// createSockPoolKey's keys (percent-encoded user, host or address, port), so the two kinds can't collide.
+std::string createHttpSockPoolKey(const std::string& hostname,
+                                  const std::string& ipaddr, uint16_t port)
+{
+  return fmt("http|%s|%s(%u)", util::toLower(hostname).c_str(),
+             ipaddr.c_str(), port);
+}
 } // namespace
 
 void DownloadEngine::poolSocket(const std::string& ipaddr, uint16_t port,
@@ -408,8 +418,15 @@ void DownloadEngine::poolSocket(const std::shared_ptr<Request>& request,
 
   Endpoint peerInfo;
   if (getPeerInfo(peerInfo, socket)) {
-    poolSocket(peerInfo.addr, peerInfo.port, A2STR::NIL, 0, socket,
-               std::move(timeout));
+    // FXPlayer fix (2026-12-07): keyed by host name AND address, not by address alone. Two host names on one
+    // CDN address (c.surrit.com and d.surrit.com share Cloudflare's) used to share pooled sockets, so a
+    // request for one went out on a TLS connection opened (SNI) for the other, and Cloudflare answered 403 --
+    // a MissAV save's thumbnail/trailer jobs and its segments, whichever came second. See
+    // createHttpSockPoolKey.
+    SocketPoolEntry e(socket, std::move(timeout));
+    poolSocket(createHttpSockPoolKey(request->getHost(), peerInfo.addr,
+                                     peerInfo.port),
+               e);
   }
 }
 
@@ -486,13 +503,16 @@ DownloadEngine::popPooledSocket(std::string& options, const std::string& ipaddr,
 }
 
 std::shared_ptr<SocketCore>
-DownloadEngine::popPooledSocket(const std::vector<std::string>& ipaddrs,
+DownloadEngine::popPooledSocket(const std::string& hostname,
+                                const std::vector<std::string>& ipaddrs,
                                 uint16_t port)
 {
   std::shared_ptr<SocketCore> s;
   for (const auto& ipaddr : ipaddrs) {
-    s = popPooledSocket(ipaddr, port, A2STR::NIL, 0);
-    if (s) {
+    auto i = findSocketPoolEntry(createHttpSockPoolKey(hostname, ipaddr, port));
+    if (i != socketPool_.end()) {
+      s = (*i).second.getSocket();
+      socketPool_.erase(i);
       break;
     }
   }

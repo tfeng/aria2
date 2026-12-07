@@ -1846,6 +1846,80 @@ std::chrono::steady_clock::duration fxRemuxTimeout(const FxMergeJob& job)
   return std::min<std::chrono::steady_clock::duration>(limit, FX_REMUX_TIMEOUT_MAX);
 }
 
+// FXPlayer (2026-12-07): MPEG-TS pieces packaged one by one (MissAV's c.surrit.com) don't continue each stream's
+// 4-bit continuity counter from one piece into the next. Each piece is valid on its own, but ffmpeg's hls demuxer
+// reads the pieces as one stream, flags the first packet after every such join "corrupt", and -xerror (kept on
+// purpose -- a real fault must fail the merge) aborts. Shift each piece's counters per PID so they continue across
+// the join; the spacing INSIDE a piece is untouched, so a real gap there is still caught. Only rewrites pieces
+// that need it, and is idempotent (a retry that reuses already-shifted pieces changes nothing). Returns false
+// with `err` only on an I/O failure; pieces that aren't TS are left alone.
+bool fxContinueTsCounters(FxMergeJob& job, size_t firstIndex, std::string& err)
+{
+  static const size_t TS_PACKET = 188;
+  if (job.segmentPaths.size() < firstIndex + 2) {
+    return true;
+  }
+  {
+    std::ifstream first(job.segmentPaths[firstIndex].c_str(), std::ios::binary);
+    char head[TS_PACKET + 1];
+    if (!first.read(head, sizeof(head)) || head[0] != 0x47 || head[TS_PACKET] != 0x47) {
+      return true; // not MPEG-TS
+    }
+  }
+  int lastCc[0x2000];
+  std::fill(std::begin(lastCc), std::end(lastCc), -1);
+  size_t joinsFixed = 0;
+  std::vector<char> data;
+  for (size_t s = firstIndex; s < job.segmentPaths.size(); ++s) {
+    const auto& path = job.segmentPaths[s];
+    std::ifstream in(path.c_str(), std::ios::binary);
+    if (!in) {
+      err = "could not read segment " + path;
+      return false;
+    }
+    data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    in.close();
+    int delta[0x2000];
+    std::fill(std::begin(delta), std::end(delta), -1);
+    bool changed = false;
+    for (size_t i = 0; i + TS_PACKET <= data.size(); i += TS_PACKET) {
+      auto* p = reinterpret_cast<unsigned char*>(&data[i]);
+      if (p[0] != 0x47) {
+        continue;
+      }
+      const int pid = ((p[1] & 0x1f) << 8) | p[2];
+      if (pid == 0x1fff || !(p[3] & 0x10)) {
+        continue; // null packet / no payload: the counter doesn't advance
+      }
+      const int cc = p[3] & 0x0f;
+      if (delta[pid] < 0) {
+        delta[pid] = lastCc[pid] < 0 ? 0 : ((lastCc[pid] + 1 - cc) & 0x0f);
+        if (delta[pid] != 0) {
+          ++joinsFixed;
+        }
+      }
+      const int shifted = (cc + delta[pid]) & 0x0f;
+      if (shifted != cc) {
+        p[3] = static_cast<unsigned char>((p[3] & 0xf0) | shifted);
+        changed = true;
+      }
+      lastCc[pid] = shifted;
+    }
+    if (changed) {
+      std::ofstream out(path.c_str(), std::ios::binary | std::ios::trunc);
+      if (!out.write(data.data(), data.size()) || !out.flush()) {
+        err = "could not rewrite segment " + path;
+        return false;
+      }
+    }
+  }
+  if (joinsFixed > 0) {
+    A2_LOG_WARN(fmt("[fxmerge] parent=%s continued TS continuity counters across %lu stream join(s)",
+                    GroupId::toHex(job.parentGid).c_str(), static_cast<unsigned long>(joinsFixed)));
+  }
+  return true;
+}
+
 bool fxRemuxSegments(FxMergeJob& job, const std::string& partPath,
                      std::string& err)
 {
@@ -1886,6 +1960,9 @@ bool fxRemuxSegments(FxMergeJob& job, const std::string& partPath,
     concatList.flush();
   }
   else {
+    if (!hasInitSegment && !fxContinueTsCounters(job, mediaStartIndex, err)) {
+      return false;
+    }
     std::ofstream list(listPath.c_str(), std::ios::binary | std::ios::trunc);
     if (!list) {
       err = "could not write ffmpeg hls playlist";

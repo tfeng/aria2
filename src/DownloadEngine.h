@@ -280,8 +280,10 @@ public:
                   uint16_t port, const std::string& username,
                   const std::string& proxyhost, uint16_t proxyport);
 
+  // Direct HTTP/HTTPS only: a socket pooled for `hostname` at one of `ipaddrs` (see createHttpSockPoolKey).
   std::shared_ptr<SocketCore>
-  popPooledSocket(const std::vector<std::string>& ipaddrs, uint16_t port);
+  popPooledSocket(const std::string& hostname,
+                  const std::vector<std::string>& ipaddrs, uint16_t port);
 
   std::shared_ptr<SocketCore>
   popPooledSocket(std::string& options, const std::vector<std::string>& ipaddrs,
