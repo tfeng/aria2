@@ -205,7 +205,7 @@ name the Chrome version and must change together:
   - the app: WebUserAgent.aria2Chrome and aria2ClientHints, the headers it sends with every job
   - aria2.conf: user-agent, the default for downloads the app didn't add
 
-Both repos currently use curl-impersonate v2.3.3, but the pinned commit alone doesn't decide the version here. Steps
+Both repos currently use curl-impersonate v2.4.2, but the pinned commit alone doesn't decide the version here. Steps
 for a newer Chrome ("Bumping the pinned revision" in the app repo's Docs/SSL.md has the details):
 
   1. Take the settings from the profile in curl-impersonate's patches/curl.patch, and how they are applied from its

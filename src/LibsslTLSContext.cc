@@ -154,6 +154,9 @@ bool applyChromeProfile(SSL_CTX* ctx)
   SSL_CTX_enable_ocsp_stapling(ctx);
   SSL_CTX_enable_signed_cert_timestamps(ctx);
   SSL_CTX_set_grease_enabled(ctx, 1);
+  // GREASE in signature_algorithms: Chrome 152+ (Chromium's kTlsGreaseSigalgs, default-on), and
+  // curl-impersonate's chrome152 profile since v2.4.0. TCP only, which is all aria2 speaks.
+  SSL_CTX_set_grease_sigalgs_enabled(ctx, 1);
   SSL_CTX_set_permute_extensions(ctx, 1);
   SSL_CTX_set_key_shares_limit(ctx, 2);
   SSL_CTX_set_key_usage_check_enabled(ctx, 1);

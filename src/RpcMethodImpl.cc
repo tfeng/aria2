@@ -203,6 +203,9 @@ struct FxMergeJob {
   std::string mode = "concat";
   bool remux = false;
   FxMergeState state = FX_MERGE_QUEUED;
+  // FXPlayer (2026-12-03): the save's creation time (ms since epoch) from mergeOptions "queueOrderKey"; -1 = none.
+  // A keyed job waits in the reserve ahead of every not-yet-started job with a larger key (fxReservedInsertPos).
+  int64_t queueOrderKey = -1;
   int errorCode = 0;
   std::string errorMessage;
   double mergeProgress = 0.0;
@@ -2531,6 +2534,49 @@ template <typename T> const T* fxParamAt(const List* params, size_t index, bool 
 }
 } // namespace
 
+// FXPlayer (2026-12-03): downloads run in the order the app's saves were CREATED, not the order they reached this
+// daemon. A retried or resumed save is resubmitted long after newer saves queued up, and plain appending put it
+// behind all of them. Returns the reserve index to insert job `parentGid` at: before the first waiting segment of
+// another merge job that has a LARGER key and has not started (none of its segments active or finished, so a video
+// already downloading is never cut off halfway). SIZE_MAX = append (no key, or nothing later is waiting).
+// Caller holds fxMergeMutex and has already registered `parentGid`'s own segments.
+size_t fxReservedInsertPos(DownloadEngine* e, a2_gid_t parentGid, int64_t orderKey)
+{
+  if (orderKey < 0) {
+    return SIZE_MAX;
+  }
+  const auto& reserved = e->getRequestGroupMan()->getReservedGroups();
+  std::map<a2_gid_t, bool> startedByParent;
+  auto started = [&](const FxMergeJob& other) {
+    auto cached = startedByParent.find(other.parentGid);
+    if (cached != startedByParent.end()) {
+      return cached->second;
+    }
+    bool any = false;
+    for (auto child : other.childGids) {
+      auto done = other.childDone.find(child);
+      if ((done != other.childDone.end() && done->second) || !reserved.get(child)) {
+        any = true;
+        break;
+      }
+    }
+    startedByParent[other.parentGid] = any;
+    return any;
+  };
+  size_t index = 0;
+  for (const auto& rg : reserved) {
+    auto owner = fxMergeChildToParent.find(rg->getGID());
+    if (owner != fxMergeChildToParent.end() && owner->second != parentGid) {
+      auto other = fxMergeJobs.find(owner->second);
+      if (other != fxMergeJobs.end() && other->second.queueOrderKey > orderKey && !started(other->second)) {
+        return index;
+      }
+    }
+    ++index;
+  }
+  return SIZE_MAX;
+}
+
 // fxplayer.addMerge's whole implementation, shared by the RPC and the jobs-file restore (2026-11-14).
 // `restoreGid` (0 = a new job) re-creates a job under the GID it had before the restart, so the app's stored GID
 // keeps working. Returns the job's parent GID.
@@ -2848,6 +2894,9 @@ a2_gid_t fxAddMerge(const List* params, DownloadEngine* e, a2_gid_t restoreGid,
 
   FxMergeJob job;
   job.parentGid = parentGid;
+  if (const auto* orderKey = getIntegerField(mergeOptsParam, "queueOrderKey")) {
+    job.queueOrderKey = std::max<int64_t>(-1, orderKey->i());
+  }
   job.outputPath = outputPath;
   job.tmpDir = tmpDir;
   job.mode = mode;
@@ -2877,7 +2926,16 @@ a2_gid_t fxAddMerge(const List* params, DownloadEngine* e, a2_gid_t restoreGid,
       e->getRequestGroupMan()->setFxVideoIdentity(parentGid, videoGroupParam->s());
     }
   }
-  e->getRequestGroupMan()->addReservedGroup(groups);
+  const size_t insertPos = fxReservedInsertPos(e, parentGid, job.queueOrderKey);
+  if (insertPos == SIZE_MAX) {
+    e->getRequestGroupMan()->addReservedGroup(groups);
+  }
+  else {
+    A2_LOG_INFO(fmt("[fxmerge] queue parent=%s orderKey=%" PRId64 " inserted at reserve position %lu (created "
+                    "before a waiting job)",
+                    GroupId::toHex(parentGid).c_str(), job.queueOrderKey, static_cast<unsigned long>(insertPos)));
+    e->getRequestGroupMan()->insertReservedGroup(insertPos, groups);
+  }
 
   A2_LOG_WARN(fmt("[fxmerge] add parent=%s segments=%lu mode=%s remux=%s tmpDir=%s output=%s overwrite=%s%s",
                   GroupId::toHex(parentGid).c_str(),

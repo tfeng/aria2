@@ -30,7 +30,7 @@
 set -euo pipefail
 
 CURL_IMPERSONATE_REPO="https://github.com/lexiforest/curl-impersonate.git"
-CURL_IMPERSONATE_SHA="050900aaeb01946c27362033f9b65033a7e03499"   # tag v2.3.3 (2026-11-27), same as the app
+CURL_IMPERSONATE_SHA="71b5a036cb3dfa390a6625fc74685dae226908b8"   # tag v2.4.2 (2026-12-07), same as the app
 
 FORCE=0
 for arg in "$@"; do
